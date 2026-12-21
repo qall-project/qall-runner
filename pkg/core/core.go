@@ -9,8 +9,8 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	"github.com/qall-project/qall-runner/pkg/backend"
 	"github.com/qall-project/qall-runner/pkg/blockstore"
-	"github.com/qall-project/qall-runner/pkg/container"
 	"github.com/qall-project/qall-runner/pkg/object"
 )
 
@@ -22,14 +22,14 @@ type Config struct {
 }
 
 type Core struct {
-	backend   container.ContainerBackend
+	backend   backend.ContainerBackend
 	workspace blockstore.BlockWorkspace // Optional when callers always supply HostBlockRegistryDir
 	cfg       Config
 	logger    *slog.Logger
 }
 
 func NewCore(
-	backend container.ContainerBackend,
+	backend backend.ContainerBackend,
 	workspace blockstore.BlockWorkspace,
 	cfg Config,
 	logger *slog.Logger,

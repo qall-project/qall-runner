@@ -35,7 +35,7 @@ type Config struct {
 	DaemonAddr            string
 	DaemonGRPCPort        string
 	NetworkName           string
-	DefaultEngine         object.Engine
+	DefaultEngine         object.ContainerEngine
 	GVisorRuntimeName     string // Docker OCI runtime name for gVisor (default: "runsc")
 	StateDir              string
 	SecretsDir            string
@@ -151,11 +151,11 @@ func (b *Backend) Close() error {
 	return nil
 }
 
-func (b *Backend) EnsureImage(
+func (b *Backend) PullImage(
 	ctx context.Context,
 	image string,
-	policy object.PullPolicy,
-	auth *object.RegistryAuth,
+	policy object.ImagePullPolicy,
+	auth *object.ImageRegistryAuth,
 	onPull func(),
 ) error {
 	image = strings.TrimSpace(image)
@@ -685,7 +685,7 @@ func (b *Backend) RemoveWorkflowRunVolumes(ctx context.Context, workflowRunID st
 	return errors.Join(errs...)
 }
 
-func (b *Backend) resolveOCIRuntime(ctx context.Context, requested object.Engine) (string, error) {
+func (b *Backend) resolveOCIRuntime(ctx context.Context, requested object.ContainerEngine) (string, error) {
 	engine := requested
 	if engine == "" {
 		engine = b.cfg.DefaultEngine
@@ -831,7 +831,7 @@ func resolveDaemonHost(ctx context.Context, cli *client.Client, networkID, overr
 	return "", false, fmt.Errorf("no gateway IP configured on docker network %s", networkID)
 }
 
-func buildContainerResources(limits object.ResourceLimits) container.Resources {
+func buildContainerResources(limits object.ContainerResourceLimits) container.Resources {
 	res := container.Resources{
 		NanoCPUs: limits.NanoCPUs,
 		Memory:   limits.MemoryBytes,
@@ -875,7 +875,7 @@ func buildEnvVars(userVars map[string]string, reserved ...string) []string {
 	return append(env, reserved...)
 }
 
-func encodeRegistryAuth(auth *object.RegistryAuth) (string, error) {
+func encodeRegistryAuth(auth *object.ImageRegistryAuth) (string, error) {
 	if auth == nil || (auth.Username == "" && auth.Password == "") {
 		return "", nil
 	}
