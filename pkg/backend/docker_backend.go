@@ -644,6 +644,47 @@ func (b *Backend) RemoveWorkflowSandbox(workflowRunID string) error {
 	return os.RemoveAll(filepath.Join(b.cfg.SandboxDir, workflowRunID))
 }
 
+func (b *Backend) RemoveWorkflowRunVolumes(ctx context.Context, workflowRunID string, names []string) error {
+	if len(names) == 0 || workflowRunID == "" {
+		return nil
+	}
+
+	wanted := make(map[string]bool, len(names))
+	for _, n := range names {
+		if n != "" {
+			wanted[n] = true
+		}
+	}
+
+	if len(wanted) == 0 {
+		return nil
+	}
+
+	opCtx, cancel := context.WithTimeout(ctx, dataloaderOpTimeout)
+	defer cancel()
+
+	filters := make(client.Filters).Add("label", object.DataloaderLabelWorkflowRunID+"="+workflowRunID)
+	volumes, err := b.client.VolumeList(opCtx, client.VolumeListOptions{Filters: filters})
+
+	if err != nil {
+		return fmt.Errorf("list dataloader volumes of workflow run %s: %w", workflowRunID, err)
+	}
+
+	var errs []error
+
+	for _, vol := range volumes.Items {
+		if !wanted[vol.Labels[object.DataloaderLabelDataloader]] {
+			continue
+		}
+
+		if err := b.removeDataloaderVolume(ctx, vol.Name); err != nil {
+			errs = append(errs, err)
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
 func (b *Backend) resolveOCIRuntime(ctx context.Context, requested object.Engine) (string, error) {
 	engine := requested
 	if engine == "" {

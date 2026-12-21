@@ -22,4 +22,5 @@ type ContainerBackend interface {
 	ReapWorkflowRunVolumes(ctx context.Context, workflowRunID string) error
 	RemoveWorkflowSandbox(workflowRunID string) error
 	Close() error
+	RemoveWorkflowRunVolumes(ctx context.Context, workflowRunID string, names []string) error
 }
