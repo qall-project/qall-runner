@@ -1,4 +1,4 @@
-package core
+package backend
 
 import (
 	"context"
@@ -20,7 +20,7 @@ type ContainerBackend interface {
 	StopAllManaged(ctx context.Context) error
 	ReapTaskVolumes(ctx context.Context, taskRunID string) error
 	ReapWorkflowRunVolumes(ctx context.Context, workflowRunID string) error
+	RemoveWorkflowRunVolumes(ctx context.Context, workflowRunID string, names []string) error
 	RemoveWorkflowSandbox(workflowRunID string) error
 	Close() error
-	RemoveWorkflowRunVolumes(ctx context.Context, workflowRunID string, names []string) error
 }
