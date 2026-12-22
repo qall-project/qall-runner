@@ -1,17 +1,25 @@
 package blockstore
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"golang.org/x/sync/singleflight"
+
+	datacodec "github.com/qall-project/qall-data/go/pkg/codec"
+	dataobj "github.com/qall-project/qall-data/go/pkg/object"
+)
+
+const (
+	defaultFetchTimeout = 60 * time.Second
+	maxCacheRetries     = 3
 )
 
 // BlockRelPathFunc returns the relative path of a block inside a mounted /registry directory.
@@ -24,11 +32,6 @@ func DefaultBlockRelPath(hash string) string {
 type Config struct {
 	StateDir     string
 	BlockRelPath BlockRelPathFunc
-}
-
-type blockNode struct {
-	PayloadHash string            `json:"payload_hash"`
-	Children    map[string]string `json:"children"`
 }
 
 type Workspace struct {
@@ -82,7 +85,7 @@ func NewWorkspace(registry BlockRegistry, cfg Config) (*Workspace, error) {
 // Stage downloads all blocks reachable from rootHashes into the local cache without creating a run mount.
 func (w *Workspace) Stage(ctx context.Context, rootHashes []string, onFetch func(rootHash string)) error {
 	for _, root := range uniqueNonEmpty(rootHashes) {
-		if _, err := w.ensureRootCached(ctx, root, onFetch); err != nil {
+		if _, err := w.ensureRootCached(ctx, root, "", onFetch); err != nil {
 			return err
 		}
 	}
@@ -90,19 +93,24 @@ func (w *Workspace) Stage(ctx context.Context, rootHashes []string, onFetch func
 	return nil
 }
 
-// Materialize ensures all blocks for rootHashes are cached, acquires a lease for runID,
+// Materialize ensures all blocks for rootHashes are cached, atomically acquires a lease for runID,
 // and hardlinks (or copies) every block into an isolated <StateDir>/runs/<runID>/registry folder.
 func (w *Workspace) Materialize(ctx context.Context, runID string, rootHashes []string, onFetch func(rootHash string)) (string, error) {
 	if err := validateSafeID("run_id", runID); err != nil {
 		return "", err
 	}
 
+	roots := uniqueNonEmpty(rootHashes)
+	if len(roots) == 0 {
+		return "", fmt.Errorf("materialize run %s: at least one root hash is required", runID)
+	}
+
 	allHashes := make(map[string]struct{})
 
-	for _, root := range uniqueNonEmpty(rootHashes) {
-		hashes, err := w.ensureRootCached(ctx, root, onFetch)
-
+	for _, root := range roots {
+		hashes, err := w.ensureRootCached(ctx, root, runID, onFetch)
 		if err != nil {
+			_ = w.ReleaseRun(runID)
 			return "", err
 		}
 
@@ -112,12 +120,10 @@ func (w *Workspace) Materialize(ctx context.Context, runID string, rootHashes []
 	}
 
 	registryDir := filepath.Join(w.runsDir, runID, "registry")
-
 	if err := os.MkdirAll(registryDir, 0o755); err != nil {
+		_ = w.ReleaseRun(runID)
 		return "", fmt.Errorf("create run registry dir: %w", err)
 	}
-
-	w.acquireLease(runID, allHashes)
 
 	for h := range allHashes {
 		src := w.cacheBlockPath(h)
@@ -162,13 +168,15 @@ func (w *Workspace) ReleaseRun(runID string) error {
 }
 
 // EvictRoots deletes cached blocks belonging to rootHashes that have zero active run leases.
+// Removal happens under w.mu so a concurrent Materialize can never lease a deleted file.
 func (w *Workspace) EvictRoots(rootHashes []string) error {
 	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	var candidates []string
 
 	for _, root := range uniqueNonEmpty(rootHashes) {
 		hashes, ok := w.rootBlocks[root]
-
 		if !ok {
 			candidates = append(candidates, root)
 			continue
@@ -178,37 +186,27 @@ func (w *Workspace) EvictRoots(rootHashes []string) error {
 		delete(w.rootBlocks, root)
 	}
 
-	var toDelete []string
+	var errs []error
 
 	for _, h := range uniqueNonEmpty(candidates) {
-		if w.refCounts[h] == 0 {
-			toDelete = append(toDelete, h)
+		if w.refCounts[h] > 0 {
+			continue
 		}
-	}
-	w.mu.Unlock()
 
-	for _, h := range toDelete {
 		if err := os.Remove(w.cacheBlockPath(h)); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("evict cached block %s: %w", h, err)
+			errs = append(errs, fmt.Errorf("evict cached block %s: %w", h, err))
 		}
 	}
 
-	return nil
+	return errors.Join(errs...)
 }
 
-func (w *Workspace) ensureRootCached(ctx context.Context, rootHash string, onFetch func(rootHash string)) ([]string, error) {
+// ensureRootCached ensures rootHash and all blocks reachable from it exist in the local cache.
+// When leaseRunID is non-empty, leases are acquired atomically while confirming files exist on disk.
+func (w *Workspace) ensureRootCached(ctx context.Context, rootHash, leaseRunID string, onFetch func(rootHash string)) ([]string, error) {
 	if err := validateSafeID("block_hash", rootHash); err != nil {
 		return nil, err
 	}
-
-	w.mu.Lock()
-	cached, ok := w.rootBlocks[rootHash]
-	if ok && w.allFilesExistLocked(cached) {
-		out := append([]string(nil), cached...)
-		w.mu.Unlock()
-		return out, nil
-	}
-	w.mu.Unlock()
 
 	notified := false
 	notifyOnce := func() {
@@ -218,6 +216,40 @@ func (w *Workspace) ensureRootCached(ctx context.Context, rootHash string, onFet
 		}
 	}
 
+	for attempt := 0; attempt < maxCacheRetries; attempt++ {
+		w.mu.Lock()
+		cached, ok := w.rootBlocks[rootHash]
+		if ok && w.allFilesExistLocked(cached) {
+			if leaseRunID != "" {
+				w.acquireLeaseLocked(leaseRunID, cached)
+			}
+			out := append([]string(nil), cached...)
+			w.mu.Unlock()
+			return out, nil
+		}
+		w.mu.Unlock()
+
+		collected, err := w.walkAndCache(ctx, rootHash, notifyOnce)
+		if err != nil {
+			return nil, err
+		}
+
+		w.mu.Lock()
+		if w.allFilesExistLocked(collected) {
+			w.rootBlocks[rootHash] = append([]string(nil), collected...)
+			if leaseRunID != "" {
+				w.acquireLeaseLocked(leaseRunID, collected)
+			}
+			w.mu.Unlock()
+			return collected, nil
+		}
+		w.mu.Unlock()
+	}
+
+	return nil, fmt.Errorf("block %s repeatedly evicted during caching", rootHash)
+}
+
+func (w *Workspace) walkAndCache(ctx context.Context, rootHash string, onRemoteFetch func()) ([]string, error) {
 	visited := make(map[string]struct{})
 	var collected []string
 
@@ -237,23 +269,16 @@ func (w *Workspace) ensureRootCached(ctx context.Context, rootHash string, onFet
 
 		visited[hash] = struct{}{}
 
-		raw, err := w.fetchOrReadBlock(ctx, hash, notifyOnce)
-
+		raw, err := w.fetchOrReadBlock(ctx, hash, onRemoteFetch)
 		if err != nil {
 			return err
 		}
 
 		collected = append(collected, hash)
 
-		if node, isNode := tryDecodeNode(raw); isNode {
-			if err := walk(node.PayloadHash); err != nil {
+		for _, ref := range extractBlockRefs(hash, raw) {
+			if err := walk(ref); err != nil {
 				return err
-			}
-
-			for _, childHash := range node.Children {
-				if err := walk(childHash); err != nil {
-					return err
-				}
 			}
 		}
 
@@ -263,10 +288,6 @@ func (w *Workspace) ensureRootCached(ctx context.Context, rootHash string, onFet
 	if err := walk(rootHash); err != nil {
 		return nil, err
 	}
-
-	w.mu.Lock()
-	w.rootBlocks[rootHash] = append([]string(nil), collected...)
-	w.mu.Unlock()
 
 	return collected, nil
 }
@@ -278,15 +299,17 @@ func (w *Workspace) fetchOrReadBlock(ctx context.Context, hash string, onRemoteF
 		return data, nil
 	}
 
-	val, err, _ := w.fetchGroup.Do(hash, func() (any, error) {
+	ch := w.fetchGroup.DoChan(hash, func() (any, error) {
 		if data, readErr := os.ReadFile(cachePath); readErr == nil {
 			return data, nil
 		}
 
 		onRemoteFetch()
 
-		data, fetchErr := w.registry.GetBlock(ctx, hash)
+		fetchCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), defaultFetchTimeout)
+		defer cancel()
 
+		data, fetchErr := w.registry.GetBlock(fetchCtx, hash)
 		if fetchErr != nil {
 			return nil, fmt.Errorf("fetch block %s: %w", hash, fetchErr)
 		}
@@ -298,25 +321,25 @@ func (w *Workspace) fetchOrReadBlock(ctx context.Context, hash string, onRemoteF
 		return data, nil
 	})
 
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.([]byte), nil
 	}
-
-	return val.([]byte), nil
 }
 
-func (w *Workspace) acquireLease(runID string, hashes map[string]struct{}) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-
+func (w *Workspace) acquireLeaseLocked(runID string, hashes []string) {
 	existing, ok := w.runLeases[runID]
-
 	if !ok {
 		existing = make(map[string]struct{}, len(hashes))
 		w.runLeases[runID] = existing
 	}
 
-	for h := range hashes {
+	for _, h := range hashes {
 		if _, alreadyLeased := existing[h]; !alreadyLeased {
 			existing[h] = struct{}{}
 			w.refCounts[h]++
@@ -347,24 +370,48 @@ func (w *Workspace) cacheBlockPath(hash string) string {
 	return filepath.Join(w.cacheDir, prefix, hash)
 }
 
-func tryDecodeNode(raw []byte) (blockNode, bool) {
-	trimmed := bytes.TrimSpace(raw)
-
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return blockNode{}, false
+// extractBlockRefs decodes qall-data DAG-CBOR node blocks (TaskNode / WorkerNode)
+// and returns referenced payload and child hashes. Non-node or raw blocks return nil.
+func extractBlockRefs(hash string, raw []byte) []string {
+	data, err := datacodec.DefaultCodec.DecodeMap(raw)
+	if err != nil {
+		return nil
 	}
 
-	var node blockNode
+	blk := dataobj.Block{Hash: hash, Data: raw}
+	blockType, _ := data["type"].(string)
 
-	if err := json.Unmarshal(trimmed, &node); err != nil {
-		return blockNode{}, false
+	switch blockType {
+	case dataobj.TypeTaskNode:
+		node, err := dataobj.TaskNodeFromBlock(blk, datacodec.DefaultCodec)
+		if err != nil {
+			return nil
+		}
+
+		refs := make([]string, 0, 1+len(node.Children))
+		if node.PayloadHash != "" {
+			refs = append(refs, node.PayloadHash)
+		}
+		for _, childHash := range node.Children {
+			if childHash != "" {
+				refs = append(refs, childHash)
+			}
+		}
+		return refs
+
+	case dataobj.TypeWorkerNode:
+		node, err := dataobj.WorkerNodeFromBlock(blk, datacodec.DefaultCodec)
+		if err != nil {
+			return nil
+		}
+		if node.PayloadHash == "" {
+			return nil
+		}
+		return []string{node.PayloadHash}
+
+	default:
+		return nil
 	}
-
-	if node.PayloadHash == "" && len(node.Children) == 0 {
-		return blockNode{}, false
-	}
-
-	return node, true
 }
 
 func writeFileAtomic(dst string, data []byte) error {
@@ -373,7 +420,6 @@ func writeFileAtomic(dst string, data []byte) error {
 	}
 
 	tmp, err := os.CreateTemp(filepath.Dir(dst), ".tmp-block-*")
-
 	if err != nil {
 		return err
 	}
@@ -414,14 +460,12 @@ func linkOrCopyFile(src, dst string) error {
 	}
 
 	in, err := os.Open(src)
-
 	if err != nil {
 		return err
 	}
 	defer in.Close()
 
 	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o444)
-
 	if err != nil {
 		return err
 	}
@@ -437,7 +481,6 @@ func uniqueNonEmpty(items []string) []string {
 
 	for _, item := range items {
 		trimmed := strings.TrimSpace(item)
-
 		if trimmed == "" {
 			continue
 		}
