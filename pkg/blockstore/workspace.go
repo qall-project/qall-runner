@@ -202,11 +202,23 @@ func (w *Workspace) EvictRoots(rootHashes []string) error {
 }
 
 // ensureRootCached ensures rootHash and all blocks reachable from it exist in the local cache.
-// When leaseRunID is non-empty, leases are acquired atomically while confirming files exist on disk.
+// Temporary pins in refCounts protect blocks from concurrent EvictRoots calls while walking.
 func (w *Workspace) ensureRootCached(ctx context.Context, rootHash, leaseRunID string, onFetch func(rootHash string)) ([]string, error) {
 	if err := validateSafeID("block_hash", rootHash); err != nil {
 		return nil, err
 	}
+
+	w.mu.Lock()
+	cached, ok := w.rootBlocks[rootHash]
+	if ok && w.allFilesExistLocked(cached) {
+		if leaseRunID != "" {
+			w.acquireLeaseLocked(leaseRunID, cached)
+		}
+		out := append([]string(nil), cached...)
+		w.mu.Unlock()
+		return out, nil
+	}
+	w.mu.Unlock()
 
 	notified := false
 	notifyOnce := func() {
@@ -216,40 +228,38 @@ func (w *Workspace) ensureRootCached(ctx context.Context, rootHash, leaseRunID s
 		}
 	}
 
-	for attempt := 0; attempt < maxCacheRetries; attempt++ {
+	pinned := make(map[string]struct{})
+	defer func() {
+		if len(pinned) == 0 {
+			return
+		}
 		w.mu.Lock()
-		cached, ok := w.rootBlocks[rootHash]
-		if ok && w.allFilesExistLocked(cached) {
-			if leaseRunID != "" {
-				w.acquireLeaseLocked(leaseRunID, cached)
-			}
-			out := append([]string(nil), cached...)
-			w.mu.Unlock()
-			return out, nil
-		}
+		w.releasePinsLocked(pinned)
 		w.mu.Unlock()
+	}()
 
-		collected, err := w.walkAndCache(ctx, rootHash, notifyOnce)
-		if err != nil {
-			return nil, err
-		}
-
-		w.mu.Lock()
-		if w.allFilesExistLocked(collected) {
-			w.rootBlocks[rootHash] = append([]string(nil), collected...)
-			if leaseRunID != "" {
-				w.acquireLeaseLocked(leaseRunID, collected)
-			}
-			w.mu.Unlock()
-			return collected, nil
-		}
-		w.mu.Unlock()
+	collected, err := w.walkAndCache(ctx, rootHash, pinned, notifyOnce)
+	if err != nil {
+		return nil, err
 	}
 
-	return nil, fmt.Errorf("block %s repeatedly evicted during caching", rootHash)
+	w.mu.Lock()
+	w.rootBlocks[rootHash] = append([]string(nil), collected...)
+	if leaseRunID != "" {
+		w.acquireLeaseLocked(leaseRunID, collected)
+	}
+	w.releasePinsLocked(pinned)
+	w.mu.Unlock()
+
+	return collected, nil
 }
 
-func (w *Workspace) walkAndCache(ctx context.Context, rootHash string, onRemoteFetch func()) ([]string, error) {
+func (w *Workspace) walkAndCache(
+	ctx context.Context,
+	rootHash string,
+	pinned map[string]struct{},
+	onRemoteFetch func(),
+) ([]string, error) {
 	visited := make(map[string]struct{})
 	var collected []string
 
@@ -268,6 +278,14 @@ func (w *Workspace) walkAndCache(ctx context.Context, rootHash string, onRemoteF
 		}
 
 		visited[hash] = struct{}{}
+
+		// Pin before reading or fetching so a concurrent EvictRoots cannot remove this block mid-walk.
+		w.mu.Lock()
+		if _, alreadyPinned := pinned[hash]; !alreadyPinned {
+			pinned[hash] = struct{}{}
+			w.refCounts[hash]++
+		}
+		w.mu.Unlock()
 
 		raw, err := w.fetchOrReadBlock(ctx, hash, onRemoteFetch)
 		if err != nil {
@@ -328,7 +346,17 @@ func (w *Workspace) fetchOrReadBlock(ctx context.Context, hash string, onRemoteF
 		if res.Err != nil {
 			return nil, res.Err
 		}
-		return res.Val.([]byte), nil
+		data := res.Val.([]byte)
+		if _, err := os.Stat(cachePath); err != nil {
+			if os.IsNotExist(err) {
+				if writeErr := writeFileAtomic(cachePath, data); writeErr != nil {
+					return nil, fmt.Errorf("cache block %s: %w", hash, writeErr)
+				}
+			} else {
+				return nil, fmt.Errorf("stat cached block %s: %w", hash, err)
+			}
+		}
+		return data, nil
 	}
 }
 
@@ -368,6 +396,16 @@ func (w *Workspace) cacheBlockPath(hash string) string {
 	}
 
 	return filepath.Join(w.cacheDir, prefix, hash)
+}
+
+func (w *Workspace) releasePinsLocked(pinned map[string]struct{}) {
+	for h := range pinned {
+		w.refCounts[h]--
+		if w.refCounts[h] <= 0 {
+			delete(w.refCounts, h)
+		}
+		delete(pinned, h)
+	}
 }
 
 // extractBlockRefs decodes qall-data DAG-CBOR node blocks (TaskNode / WorkerNode)

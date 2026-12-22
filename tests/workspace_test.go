@@ -1,9 +1,10 @@
 package tests
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -11,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	dataobj "github.com/qall-project/qall-data/go/pkg/object"
 	"github.com/qall-project/qall-runner/pkg/blockstore"
 )
 
@@ -50,7 +52,6 @@ func (r *stubBlockRegistry) GetBlock(ctx context.Context, hash string) ([]byte, 
 	}
 
 	data, ok := r.blocks[hash]
-
 	if !ok {
 		return nil, errors.New("block not found: " + hash)
 	}
@@ -64,19 +65,82 @@ func (r *stubBlockRegistry) fetchCount(hash string) int {
 	return r.fetches[hash]
 }
 
-func mustNodeJSON(t *testing.T, payloadHash string, children map[string]string) []byte {
+func mustTaskPayloadBlock(t *testing.T, code string) dataobj.Block {
 	t.Helper()
 
-	raw, err := json.Marshal(map[string]any{
-		"payload_hash": payloadHash,
-		"children":     children,
-	})
-
+	blk, err := (dataobj.TaskPayload{
+		Code:       code,
+		CodeFormat: "qall v1",
+		Environment: dataobj.TaskEnvironment{
+			Image:        "python:3.12-slim",
+			Requirements: []string{"numpy"},
+		},
+	}).ToBlock(nil)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("encode TaskPayload: %v", err)
 	}
 
-	return raw
+	return blk
+}
+
+func mustTaskNodeBlock(t *testing.T, payloadHash string, children map[string]string) dataobj.Block {
+	t.Helper()
+
+	node := dataobj.NewTaskNode(payloadHash)
+	if children != nil {
+		node.Children = children
+	}
+
+	blk, err := node.ToBlock(nil)
+	if err != nil {
+		t.Fatalf("encode TaskNode: %v", err)
+	}
+
+	return blk
+}
+
+func mustWorkerPayloadBlock(t *testing.T, code string) dataobj.Block {
+	t.Helper()
+
+	blk, err := (dataobj.WorkerPayload{
+		Code:       code,
+		CodeFormat: "qall v1",
+		Environment: dataobj.WorkerEnvironment{
+			Image:        "python:3.12-slim",
+			Requirements: []string{"qiskit"},
+		}.ToMap(),
+	}).ToBlock(nil)
+	if err != nil {
+		t.Fatalf("encode WorkerPayload: %v", err)
+	}
+
+	return blk
+}
+
+func mustWorkerNodeBlock(t *testing.T, payloadHash string) dataobj.Block {
+	t.Helper()
+
+	blk, err := (dataobj.WorkerNode{
+		PayloadHash: payloadHash,
+		Metadata: dataobj.WorkerMetadata{
+			Name:     "worker-test",
+			Provider: "local",
+		}.ToMap(),
+	}).ToBlock(nil)
+	if err != nil {
+		t.Fatalf("encode WorkerNode: %v", err)
+	}
+
+	return blk
+}
+
+func cachePathFor(stateDir, hash string) string {
+	prefix := hash
+	if len(prefix) > 2 {
+		prefix = prefix[:2]
+	}
+
+	return filepath.Join(stateDir, "cache", "blocks", prefix, hash)
 }
 
 func TestWorkspace_ValidationErrors(t *testing.T) {
@@ -85,7 +149,6 @@ func TestWorkspace_ValidationErrors(t *testing.T) {
 	}
 
 	ws, err := blockstore.NewWorkspace(newStubBlockRegistry(nil), blockstore.Config{StateDir: t.TempDir()})
-
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
@@ -104,16 +167,29 @@ func TestWorkspace_ValidationErrors(t *testing.T) {
 }
 
 func TestWorkspace_StageAndMaterializeDAG(t *testing.T) {
-	reg := newStubBlockRegistry(map[string][]byte{
-		"root_node":  mustNodeJSON(t, "payload_a", map[string]string{"child": "child_node"}),
-		"child_node": mustNodeJSON(t, "payload_b", nil),
-		"payload_a":  []byte(`{"type":"task","code":"print(1)"}`),
-		"payload_b":  []byte(`{"type":"worker","code":"print(2)"}`),
-		"artifact_1": []byte(`{"theta":0.5}`),
-	})
+	payloadA := mustTaskPayloadBlock(t, "print('a')")
+	payloadB := mustTaskPayloadBlock(t, "print('b')")
+	childNode := mustTaskNodeBlock(t, payloadB.Hash, nil)
+	rootNode := mustTaskNodeBlock(t, payloadA.Hash, map[string]string{"child": childNode.Hash})
 
+	workerPayload := mustWorkerPayloadBlock(t, "serve()")
+	workerNode := mustWorkerNodeBlock(t, workerPayload.Hash)
+
+	artifactHash := "raw_artifact_1"
+	artifactBytes := []byte("binary-artifact-content")
+
+	blocks := map[string][]byte{
+		rootNode.Hash:      rootNode.Data,
+		childNode.Hash:     childNode.Data,
+		payloadA.Hash:      payloadA.Data,
+		payloadB.Hash:      payloadB.Data,
+		workerNode.Hash:    workerNode.Data,
+		workerPayload.Hash: workerPayload.Data,
+		artifactHash:       artifactBytes,
+	}
+
+	reg := newStubBlockRegistry(blocks)
 	ws, err := blockstore.NewWorkspace(reg, blockstore.Config{StateDir: t.TempDir()})
-
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,16 +199,16 @@ func TestWorkspace_StageAndMaterializeDAG(t *testing.T) {
 		fetchedRoots = append(fetchedRoots, root)
 	}
 
-	// Stage downloads the whole tree once and invokes onFetch once per uncached root.
-	if err := ws.Stage(context.Background(), []string{"root_node", "artifact_1", ""}, onFetch); err != nil {
+	// Stage downloads TaskNode + WorkerNode DAGs and raw artifact, invoking onFetch once per root.
+	if err := ws.Stage(context.Background(), []string{rootNode.Hash, workerNode.Hash, artifactHash, ""}, onFetch); err != nil {
 		t.Fatalf("Stage failed: %v", err)
 	}
 
-	if len(fetchedRoots) != 2 {
-		t.Fatalf("expected 2 onFetch notifications, got %v", fetchedRoots)
+	if len(fetchedRoots) != 3 {
+		t.Fatalf("expected 3 onFetch notifications, got %v", fetchedRoots)
 	}
 
-	for _, h := range []string{"root_node", "child_node", "payload_a", "payload_b", "artifact_1"} {
+	for h := range blocks {
 		if got := reg.fetchCount(h); got != 1 {
 			t.Fatalf("expected 1 fetch for %s, got %d", h, got)
 		}
@@ -140,10 +216,9 @@ func TestWorkspace_StageAndMaterializeDAG(t *testing.T) {
 
 	// Materialize hits local cache without calling the registry or onFetch again.
 	var secondFetchCalled atomic.Bool
-	regDir, err := ws.Materialize(context.Background(), "run-1", []string{"root_node", "artifact_1"}, func(string) {
+	regDir, err := ws.Materialize(context.Background(), "run-1", []string{rootNode.Hash, workerNode.Hash, artifactHash}, func(string) {
 		secondFetchCalled.Store(true)
 	})
-
 	if err != nil {
 		t.Fatalf("Materialize failed: %v", err)
 	}
@@ -152,29 +227,30 @@ func TestWorkspace_StageAndMaterializeDAG(t *testing.T) {
 		t.Fatal("expected cache hit with no remote fetch callback")
 	}
 
-	for _, h := range []string{"root_node", "child_node", "payload_a", "payload_b", "artifact_1"} {
+	for h, want := range blocks {
 		p := filepath.Join(regDir, blockstore.DefaultBlockRelPath(h))
-		data, err := os.ReadFile(p)
-
+		got, err := os.ReadFile(p)
 		if err != nil {
 			t.Fatalf("expected materialized block %s at %s: %v", h, p, err)
 		}
 
-		if string(data) != string(reg.blocks[h]) {
-			t.Fatalf("block %s content mismatch: got %q", h, string(data))
+		if !bytes.Equal(got, want) {
+			t.Fatalf("block %s content mismatch", h)
 		}
 	}
 }
 
 func TestWorkspace_ConcurrentSingleflightDeduplication(t *testing.T) {
+	sharedPayload := mustTaskPayloadBlock(t, "pass")
+	sharedRoot := mustTaskNodeBlock(t, sharedPayload.Hash, nil)
+
 	reg := newStubBlockRegistry(map[string][]byte{
-		"shared_root":    mustNodeJSON(t, "shared_payload", nil),
-		"shared_payload": []byte(`{"type":"task","code":"pass"}`),
+		sharedRoot.Hash:    sharedRoot.Data,
+		sharedPayload.Hash: sharedPayload.Data,
 	})
 	reg.delay = 30 * time.Millisecond
 
 	ws, err := blockstore.NewWorkspace(reg, blockstore.Config{StateDir: t.TempDir()})
-
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +263,7 @@ func TestWorkspace_ConcurrentSingleflightDeduplication(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			errs[idx] = ws.Stage(context.Background(), []string{"shared_root"}, nil)
+			errs[idx] = ws.Stage(context.Background(), []string{sharedRoot.Hash}, nil)
 		}(i)
 	}
 
@@ -199,42 +275,52 @@ func TestWorkspace_ConcurrentSingleflightDeduplication(t *testing.T) {
 		}
 	}
 
-	if got := reg.fetchCount("shared_root"); got != 1 {
+	if got := reg.fetchCount(sharedRoot.Hash); got != 1 {
 		t.Fatalf("expected singleflight to deduplicate shared_root fetches to 1, got %d", got)
 	}
 
-	if got := reg.fetchCount("shared_payload"); got != 1 {
+	if got := reg.fetchCount(sharedPayload.Hash); got != 1 {
 		t.Fatalf("expected singleflight to deduplicate shared_payload fetches to 1, got %d", got)
 	}
 }
 
 func TestWorkspace_RefCountedEvictionProtectsActiveRuns(t *testing.T) {
 	stateDir := t.TempDir()
+
+	sharedLeaf := mustTaskPayloadBlock(t, "return 'shared'")
+	leaf1 := mustTaskPayloadBlock(t, "return 'only-1'")
+	leaf2 := mustTaskPayloadBlock(t, "return 'only-2'")
+	child1 := mustTaskNodeBlock(t, leaf1.Hash, nil)
+	child2 := mustTaskNodeBlock(t, leaf2.Hash, nil)
+	root1 := mustTaskNodeBlock(t, sharedLeaf.Hash, map[string]string{"only1": child1.Hash})
+	root2 := mustTaskNodeBlock(t, sharedLeaf.Hash, map[string]string{"only2": child2.Hash})
+
 	reg := newStubBlockRegistry(map[string][]byte{
-		"root_1":      mustNodeJSON(t, "shared_leaf", map[string]string{"only1": "leaf_1"}),
-		"root_2":      mustNodeJSON(t, "shared_leaf", map[string]string{"only2": "leaf_2"}),
-		"shared_leaf": []byte("shared"),
-		"leaf_1":      []byte("only-1"),
-		"leaf_2":      []byte("only-2"),
+		root1.Hash:      root1.Data,
+		root2.Hash:      root2.Data,
+		child1.Hash:     child1.Data,
+		child2.Hash:     child2.Data,
+		leaf1.Hash:      leaf1.Data,
+		leaf2.Hash:      leaf2.Data,
+		sharedLeaf.Hash: sharedLeaf.Data,
 	})
 
 	ws, err := blockstore.NewWorkspace(reg, blockstore.Config{StateDir: stateDir})
-
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	dir1, err := ws.Materialize(context.Background(), "run-1", []string{"root_1"}, nil)
+	dir1, err := ws.Materialize(context.Background(), "run-1", []string{root1.Hash}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	dir2, err := ws.Materialize(context.Background(), "run-2", []string{"root_2"}, nil)
+	dir2, err := ws.Materialize(context.Background(), "run-2", []string{root2.Hash}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// Finish run-1 and attempt to evict root_1: leaf_1 should be evicted, shared_leaf must survive for run-2.
+	// Finish run-1 and evict root1: leaf1/child1/root1 are evicted, sharedLeaf must survive for run-2.
 	if err := ws.ReleaseRun("run-1"); err != nil {
 		t.Fatalf("ReleaseRun(run-1) failed: %v", err)
 	}
@@ -243,38 +329,105 @@ func TestWorkspace_RefCountedEvictionProtectsActiveRuns(t *testing.T) {
 		t.Fatalf("expected run-1 registry dir %s to be deleted", dir1)
 	}
 
-	if err := ws.EvictRoots([]string{"root_1"}); err != nil {
-		t.Fatalf("EvictRoots(root_1) failed: %v", err)
+	if err := ws.EvictRoots([]string{root1.Hash}); err != nil {
+		t.Fatalf("EvictRoots(root1) failed: %v", err)
 	}
 
-	// leaf_1 is unleased -> evicted from cache.
-	leaf1Cache := filepath.Join(stateDir, "cache", "blocks", "le", "leaf_1")
-	if _, err := os.Stat(leaf1Cache); !os.IsNotExist(err) {
-		t.Fatalf("expected leaf_1 to be evicted from cache")
+	for _, evicted := range []string{root1.Hash, child1.Hash, leaf1.Hash} {
+		if _, err := os.Stat(cachePathFor(stateDir, evicted)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be evicted from cache", evicted)
+		}
 	}
 
-	// shared_leaf is still leased by run-2 -> preserved in cache and in run-2 mount.
-	sharedCache := filepath.Join(stateDir, "cache", "blocks", "sh", "shared_leaf")
+	sharedCache := cachePathFor(stateDir, sharedLeaf.Hash)
 	if _, err := os.Stat(sharedCache); err != nil {
 		t.Fatalf("expected shared_leaf to remain cached while run-2 holds a lease: %v", err)
 	}
 
-	if _, err := os.Stat(filepath.Join(dir2, blockstore.DefaultBlockRelPath("shared_leaf"))); err != nil {
+	if _, err := os.Stat(filepath.Join(dir2, blockstore.DefaultBlockRelPath(sharedLeaf.Hash))); err != nil {
 		t.Fatalf("expected shared_leaf to remain readable in run-2 dir: %v", err)
 	}
 
-	// Release run-2 and evict root_2 -> shared_leaf and leaf_2 are now evicted.
+	// Release run-2 and evict root2 -> sharedLeaf, root2, child2, leaf2 are all evicted.
 	if err := ws.ReleaseRun("run-2"); err != nil {
 		t.Fatalf("ReleaseRun(run-2) failed: %v", err)
 	}
 
-	if err := ws.EvictRoots([]string{"root_2"}); err != nil {
-		t.Fatalf("EvictRoots(root_2) failed: %v", err)
+	if err := ws.EvictRoots([]string{root2.Hash}); err != nil {
+		t.Fatalf("EvictRoots(root2) failed: %v", err)
 	}
 
-	if _, err := os.Stat(sharedCache); !os.IsNotExist(err) {
-		t.Fatalf("expected shared_leaf to be evicted once all leases are released")
+	for _, evicted := range []string{sharedLeaf.Hash, root2.Hash, child2.Hash, leaf2.Hash} {
+		if _, err := os.Stat(cachePathFor(stateDir, evicted)); !os.IsNotExist(err) {
+			t.Fatalf("expected %s to be evicted once all leases are released", evicted)
+		}
 	}
+}
+
+func TestWorkspace_ConcurrentMaterializeAndEvict(t *testing.T) {
+	stateDir := t.TempDir()
+	payload := mustTaskPayloadBlock(t, "return 42")
+	root := mustTaskNodeBlock(t, payload.Hash, nil)
+
+	reg := newStubBlockRegistry(map[string][]byte{
+		root.Hash:    root.Data,
+		payload.Hash: payload.Data,
+	})
+
+	ws, err := blockstore.NewWorkspace(reg, blockstore.Config{StateDir: stateDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var evictWG sync.WaitGroup
+	evictWG.Add(1)
+	go func() {
+		defer evictWG.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			default:
+				_ = ws.EvictRoots([]string{root.Hash})
+				time.Sleep(time.Millisecond)
+			}
+		}
+	}()
+
+	const rounds = 20
+	for i := 0; i < rounds; i++ {
+		runID := fmt.Sprintf("run-%d", i)
+		dir, err := ws.Materialize(context.Background(), runID, []string{root.Hash}, nil)
+		if err != nil {
+			cancel()
+			evictWG.Wait()
+			t.Fatalf("Materialize(%s) failed under concurrent eviction: %v", runID, err)
+		}
+
+		// While the lease is active, every block must exist in both the cache and the run dir.
+		for _, h := range []string{root.Hash, payload.Hash} {
+			if _, err := os.Stat(cachePathFor(stateDir, h)); err != nil {
+				cancel()
+				evictWG.Wait()
+				t.Fatalf("leased block %s vanished from cache during %s: %v", h, runID, err)
+			}
+			if _, err := os.Stat(filepath.Join(dir, blockstore.DefaultBlockRelPath(h))); err != nil {
+				cancel()
+				evictWG.Wait()
+				t.Fatalf("leased block %s missing in %s: %v", h, dir, err)
+			}
+		}
+
+		if err := ws.ReleaseRun(runID); err != nil {
+			cancel()
+			evictWG.Wait()
+			t.Fatalf("ReleaseRun(%s) failed: %v", runID, err)
+		}
+	}
+
+	cancel()
+	evictWG.Wait()
 }
 
 func TestWorkspace_CustomBlockRelPath(t *testing.T) {
@@ -288,7 +441,6 @@ func TestWorkspace_CustomBlockRelPath(t *testing.T) {
 			return filepath.Join("objects", hash[:2], hash)
 		},
 	})
-
 	if err != nil {
 		t.Fatal(err)
 	}
