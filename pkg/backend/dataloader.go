@@ -101,8 +101,8 @@ func (b *Backend) dataloaderMounts(
 		}
 	}
 
+	// Resolve local bind mounts up front so an invalid dst fails before any remote volume is created.
 	localMounts, err := b.dataloaderLocalMounts(specs)
-
 	if err != nil {
 		return nil, err
 	}
@@ -118,9 +118,13 @@ func (b *Backend) dataloaderMounts(
 	seen := make(map[string]bool)
 
 	cleanup := func() {
+		rollbackCtx := context.WithoutCancel(ctx)
 		for i := len(created) - 1; i >= 0; i-- {
-			if err := b.removeDataloaderVolume(ctx, created[i]); err != nil {
-				b.logger.Warn("failed to roll back dataloader volume", slog.String("volume", created[i]), slog.Any("error", err))
+			if err := b.removeDataloaderVolume(rollbackCtx, created[i]); err != nil {
+				b.logger.Warn("failed to roll back dataloader volume",
+					slog.String("volume", created[i]),
+					slog.Any("error", err),
+				)
 			}
 		}
 	}
@@ -131,15 +135,18 @@ func (b *Backend) dataloaderMounts(
 		}
 
 		target, err := dataloaderMountTarget(spec.Dst)
-
 		if err != nil {
 			cleanup()
-			return nil, newDataloaderMountError(spec.Name, "mount-target", err, `choose a relative sub-directory, e.g. "my_bucket"`)
+			return nil, newDataloaderMountError(
+				spec.Name,
+				"mount-target",
+				err,
+				`choose a dst that is a relative sub-directory, e.g. "my_bucket" or "data/mnist"`,
+			)
 		}
 
 		volName := dataloaderVolumeName(workflowRunID, taskRunID, spec.Name)
 		key := volName + "|" + target
-
 		if seen[key] {
 			continue
 		}
@@ -175,16 +182,19 @@ func (b *Backend) ensureRclonePluginAvailable(ctx context.Context) error {
 	arch := goruntime.GOARCH
 	hint := dataloaderPluginHint(arch)
 
+	if b.client == nil {
+		return newDataloaderMountError("*", "preflight", object.ErrDataloaderDependencyMissing, hint)
+	}
+
 	opCtx, cancel := context.WithTimeout(ctx, dataloaderOpTimeout)
 	defer cancel()
 
-	if version, err := b.client.ServerVersion(opCtx, client.ServerVersionOptions{}); err == nil {
+	if version, err := b.client.ServerVersion(opCtx, client.ServerVersionOptions{}); err == nil && version.Arch != "" {
 		arch = version.Arch
 		hint = dataloaderPluginHint(arch)
 	}
 
 	plugins, err := b.client.PluginList(opCtx, client.PluginListOptions{})
-
 	if err != nil {
 		return newDataloaderMountError("*", "preflight", fmt.Errorf("list Docker plugins: %w", err), hint)
 	}
@@ -198,7 +208,7 @@ func (b *Backend) ensureRclonePluginAvailable(ctx context.Context) error {
 			return newDataloaderMountError(
 				"*",
 				"preflight",
-				fmt.Errorf("rclone Docker volume plugin %q is disabled: %w", p.Name, object.ErrDataloaderDependencyMissing),
+				fmt.Errorf("rclone Docker volume plugin %q is installed but disabled: %w", p.Name, object.ErrDataloaderDependencyMissing),
 				hint+"; enable it with: docker plugin enable "+p.Name,
 			)
 		}
@@ -221,15 +231,23 @@ func (b *Backend) ensureDataloaderVolume(
 ) (string, error) {
 	hint := dataloaderPluginHint(goruntime.GOARCH)
 
+	if b.client == nil {
+		return "", newDataloaderMountError(spec.Name, "volume-create", object.ErrDataloaderDependencyMissing, hint)
+	}
+
 	if err := validatePathSegment("dataloader_name", spec.Name); err != nil {
 		return "", newDataloaderMountError(spec.Name, "volume-create", err, "dataloader names must be safe label values")
 	}
 
 	volName := dataloaderVolumeName(workflowRunID, taskRunID, spec.Name)
 	opts, err := rcloneDriverOpts(spec)
-
 	if err != nil {
-		return "", newDataloaderMountError(spec.Name, "volume-create", redactErrorValues(err, credentialValues(spec)...), "check dataloader source and credentials")
+		return "", newDataloaderMountError(
+			spec.Name,
+			"volume-create",
+			redactErrorValues(err, credentialValues(spec)...),
+			"check the dataloader source and credentials",
+		)
 	}
 
 	labels := map[string]string{
@@ -237,7 +255,6 @@ func (b *Backend) ensureDataloaderVolume(
 		object.DataloaderLabelWorkflowRunID: workflowRunID,
 		object.DataloaderLabelSrcHash:       shortDigest(spec.Src),
 	}
-
 	if taskRunID != "" {
 		labels[object.DataloaderLabelTaskRunID] = taskRunID
 	}
@@ -252,13 +269,16 @@ func (b *Backend) ensureDataloaderVolume(
 			DriverOpts: opts,
 			Labels:     labels,
 		})
-
 		return err
 	}
 
 	err = create()
-
 	if err != nil && isDataloaderVolumeConflict(err) {
+		b.logger.Info("dataloader volume exists with stale options, recreating",
+			slog.String("volume", volName),
+			slog.String("dataloader", spec.Name),
+		)
+
 		if removeErr := b.removeDataloaderVolume(ctx, volName); removeErr != nil {
 			return "", newDataloaderMountError(
 				spec.Name,
@@ -272,6 +292,10 @@ func (b *Backend) ensureDataloaderVolume(
 	}
 
 	if err != nil {
+		if targeted := unsupportedOptionHint(err); targeted != "" {
+			hint = targeted
+		}
+
 		return "", newDataloaderMountError(
 			spec.Name,
 			"volume-create",
@@ -280,11 +304,18 @@ func (b *Backend) ensureDataloaderVolume(
 		)
 	}
 
+	b.logger.Info("dataloader volume ready",
+		slog.String("volume", volName),
+		slog.String("workflow_run_id", workflowRunID),
+		slog.String("task_run_id", taskRunID),
+		slog.String("dataloader", spec.Name),
+	)
+
 	return volName, nil
 }
 
 func (b *Backend) removeDataloaderVolume(ctx context.Context, volName string) error {
-	if volName == "" {
+	if b.client == nil || volName == "" {
 		return nil
 	}
 
@@ -295,7 +326,6 @@ func (b *Backend) removeDataloaderVolume(ctx context.Context, volName string) er
 		if errdefs.IsNotFound(err) {
 			return nil
 		}
-
 		return fmt.Errorf("remove dataloader volume %s: %w", volName, err)
 	}
 
@@ -303,15 +333,19 @@ func (b *Backend) removeDataloaderVolume(ctx context.Context, volName string) er
 }
 
 func (b *Backend) removeDataloaderVolumesBestEffort(ctx context.Context, volumeNames []string) {
+	rollbackCtx := context.WithoutCancel(ctx)
 	for _, volName := range volumeNames {
-		if err := b.removeDataloaderVolume(ctx, volName); err != nil {
-			b.logger.Warn("failed to roll back dataloader volume", slog.String("volume", volName), slog.Any("error", err))
+		if err := b.removeDataloaderVolume(rollbackCtx, volName); err != nil {
+			b.logger.Warn("failed to roll back dataloader volume",
+				slog.String("volume", volName),
+				slog.Any("error", err),
+			)
 		}
 	}
 }
 
 func (b *Backend) reapVolumesByLabel(ctx context.Context, labelKey, labelVal string) error {
-	if labelVal == "" {
+	if b.client == nil || labelVal == "" {
 		return nil
 	}
 
@@ -320,13 +354,11 @@ func (b *Backend) reapVolumesByLabel(ctx context.Context, labelKey, labelVal str
 
 	filters := make(client.Filters).Add("label", labelKey+"="+labelVal)
 	volumes, err := b.client.VolumeList(opCtx, client.VolumeListOptions{Filters: filters})
-
 	if err != nil {
 		return fmt.Errorf("list dataloader volumes (%s=%s): %w", labelKey, labelVal, err)
 	}
 
 	var errs []error
-
 	for _, vol := range volumes.Items {
 		if err := b.removeDataloaderVolume(ctx, vol.Name); err != nil {
 			errs = append(errs, err)
@@ -342,6 +374,9 @@ func (b *Backend) isForbiddenLocalSource(cleanedPath string) bool {
 	}
 
 	for _, restricted := range []string{b.cfg.SecretsDir, b.cfg.StateDir} {
+		if strings.TrimSpace(restricted) == "" {
+			continue
+		}
 		root := filepath.Clean(restricted)
 		if cleanedPath == root || strings.HasPrefix(cleanedPath, root+string(filepath.Separator)) {
 			return true
@@ -362,23 +397,24 @@ func (b *Backend) dataloaderLocalMounts(specs []object.DataloaderSpec) ([]localM
 
 	for _, spec := range specs {
 		hostPath := extractLocalHostPath(spec.Src)
-
 		if hostPath == "" || b.isForbiddenLocalSource(hostPath) {
 			continue
 		}
 
 		target, err := dataloaderMountTarget(spec.Dst)
-
 		if err != nil {
-			return nil, newDataloaderMountError(spec.Name, "mount-target", err, `choose a relative sub-directory, e.g. "local_data"`)
+			return nil, newDataloaderMountError(
+				spec.Name,
+				"mount-target",
+				err,
+				`choose a dst that is a relative sub-directory, e.g. "local_directory"`,
+			)
 		}
 
 		key := hostPath + "|" + target
-
 		if seen[key] {
 			continue
 		}
-
 		seen[key] = true
 		mounts = append(mounts, localMountPair{Source: hostPath, Target: target})
 	}
@@ -388,31 +424,28 @@ func (b *Backend) dataloaderLocalMounts(specs []object.DataloaderSpec) ([]localM
 
 func rcloneDriverOpts(spec object.DataloaderSpec) (map[string]string, error) {
 	src := strings.TrimSpace(spec.Src)
-
 	if src == "" {
 		return nil, fmt.Errorf("dataloader %q has an empty source", spec.Name)
 	}
 
 	parsed, err := url.Parse(src)
-
 	if err != nil {
+		// url.Error embeds the raw URL, which may carry credentials: never wrap it.
 		return nil, fmt.Errorf("dataloader %q has an unparseable source URL", spec.Name)
 	}
 
 	if parsed.User != nil {
-		return nil, fmt.Errorf("dataloader %q must pass credentials via credentials map, not URL", spec.Name)
+		return nil, fmt.Errorf("dataloader %q must pass credentials via the credentials map, not embedded in the source URL", spec.Name)
 	}
 
 	backend, err := rcloneBackendForScheme(parsed.Scheme)
-
 	if err != nil {
 		return nil, fmt.Errorf("dataloader %q: %w", spec.Name, err)
 	}
 
 	objectPath := strings.Trim(parsed.Host+"/"+strings.TrimPrefix(parsed.Path, "/"), "/")
-
 	if objectPath == "" {
-		return nil, fmt.Errorf("dataloader %q source does not name a bucket or container", spec.Name)
+		return nil, fmt.Errorf("dataloader %q source %q does not name a bucket or container", spec.Name, parsed.Scheme+"://")
 	}
 
 	opts := map[string]string{
@@ -433,6 +466,7 @@ func rcloneDriverOpts(spec object.DataloaderSpec) (map[string]string, error) {
 
 	switch backend {
 	case "s3":
+		// Avoid HeadBucket/CreateBucket on first write when creds only grant object-level access.
 		opts["s3-no-check-bucket"] = "true"
 		if v := lookupCredential(creds, "key", "access_key", "access_key_id", "aws_access_key_id", "access-key-id"); v != "" {
 			opts["s3-access-key-id"] = sanitiseOptionValue(v)
@@ -485,37 +519,42 @@ func rcloneBackendForScheme(scheme string) (string, error) {
 	case "az", "azureblob", "adl":
 		return "azureblob", nil
 	default:
-		return "", fmt.Errorf("unsupported dataloader scheme %q", scheme)
+		return "", fmt.Errorf(
+			"unsupported dataloader backend %q: supported schemes are s3:// (s3, s3a, s3n), gs:// (gs, gcs) and az:// (azureblob, adl)",
+			scheme,
+		)
 	}
 }
 
 func normalizeDst(dst string) (string, error) {
-	norm := strings.ReplaceAll(strings.TrimSpace(dst), `\`, "/")
+	if strings.TrimSpace(dst) == "" {
+		return "", fmt.Errorf("dataloader dst must not be empty")
+	}
 
+	norm := strings.ReplaceAll(strings.TrimSpace(dst), `\`, "/")
 	for strings.HasPrefix(norm, "./") {
 		norm = norm[2:]
 	}
-
 	norm = strings.Trim(norm, "/")
 
 	if norm == "" {
-		return "", fmt.Errorf("dataloader dst %q must point to a sub-directory, not root", dst)
+		return "", fmt.Errorf("dataloader dst %q must point to a sub-directory, not the root", dst)
 	}
 
-	var kept []string
+	parts := strings.Split(norm, "/")
+	kept := make([]string, 0, len(parts))
 
-	for _, part := range strings.Split(norm, "/") {
+	for _, part := range parts {
 		if part == ".." {
-			return "", fmt.Errorf("dataloader dst %q must not contain '..'", dst)
+			return "", fmt.Errorf("dataloader dst %q must not contain '..' path traversal", dst)
 		}
-
 		if part != "" && part != "." {
 			kept = append(kept, part)
 		}
 	}
 
 	if len(kept) == 0 {
-		return "", fmt.Errorf("dataloader dst %q normalized to empty path", dst)
+		return "", fmt.Errorf("dataloader dst %q normalized to an empty mount point", dst)
 	}
 
 	return strings.Join(kept, "/"), nil
@@ -523,13 +562,11 @@ func normalizeDst(dst string) (string, error) {
 
 func dataloaderMountTarget(dst string) (string, error) {
 	norm, err := normalizeDst(dst)
-
 	if err != nil {
 		return "", err
 	}
 
 	target := "/" + norm
-
 	if reservedDataloaderTargets[target] {
 		return "", fmt.Errorf("dataloader dst %q maps to reserved container path %q", dst, target)
 	}
@@ -548,7 +585,6 @@ func shortDigest(s string) string {
 
 func isRemoteDataloaderSrc(src string) bool {
 	parsed, err := url.Parse(strings.TrimSpace(src))
-
 	if err != nil {
 		return false
 	}
@@ -559,7 +595,6 @@ func isRemoteDataloaderSrc(src string) bool {
 
 func extractLocalHostPath(src string) string {
 	src = strings.TrimSpace(src)
-
 	if src == "" || isRemoteDataloaderSrc(src) {
 		return ""
 	}
@@ -569,7 +604,6 @@ func extractLocalHostPath(src string) string {
 	}
 
 	cleaned := filepath.Clean(src)
-
 	if !filepath.IsAbs(cleaned) {
 		return ""
 	}
@@ -579,10 +613,9 @@ func extractLocalHostPath(src string) string {
 
 func normalisedCredentials(creds map[string]string) map[string]string {
 	out := make(map[string]string, len(creds))
-
 	for k, v := range creds {
-		if v = strings.TrimSpace(v); v != "" {
-			out[strings.ToLower(strings.TrimSpace(k))] = v
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			out[strings.ToLower(strings.TrimSpace(k))] = trimmed
 		}
 	}
 
@@ -633,21 +666,50 @@ func isDataloaderVolumeConflict(err error) bool {
 	return strings.Contains(msg, "already exists") && (strings.Contains(msg, "option") || strings.Contains(msg, "different"))
 }
 
-func dataloaderPluginHint(arch string) string {
-	normArch := strings.ToLower(strings.TrimSpace(arch))
+func unsupportedOptionHint(err error) string {
+	if err == nil {
+		return ""
+	}
 
-	switch normArch {
-	case "x86_64", "x86-64", "amd64":
-		normArch = "amd64"
-	case "aarch64", "arm64", "arm64v8":
-		normArch = "arm64"
-	case "":
-		normArch = goruntime.GOARCH
+	msg := err.Error()
+	if !strings.Contains(strings.ToLower(msg), "unsupported backend option") {
+		return ""
+	}
+
+	option := "one of the volume options"
+	if start := strings.Index(msg, `"`); start >= 0 {
+		rest := msg[start+1:]
+		if end := strings.Index(rest, `"`); end >= 0 {
+			option = "option " + msg[start:start+1+end+1]
+		}
 	}
 
 	return fmt.Sprintf(
-		"install the rclone Docker volume plugin: docker plugin install rclone/docker-volume-rclone:%s --alias rclone --grant-all-permissions (and ensure fuse3 / /dev/fuse is available)",
-		normArch,
+		"the installed rclone Docker volume plugin rejected %s as unsupported; upgrade the plugin: docker plugin upgrade rclone/docker-volume-rclone --grant-all-permissions rclone/docker-volume-rclone",
+		option,
+	)
+}
+
+func normalisePluginArch(arch string) string {
+	switch strings.ToLower(strings.TrimSpace(arch)) {
+	case "x86_64", "x86-64", "amd64":
+		return "amd64"
+	case "aarch64", "arm64", "arm64v8":
+		return "arm64"
+	case "armv7l", "armhf", "arm":
+		return "arm"
+	default:
+		if strings.TrimSpace(arch) == "" {
+			return goruntime.GOARCH
+		}
+		return strings.ToLower(strings.TrimSpace(arch))
+	}
+}
+
+func dataloaderPluginHint(arch string) string {
+	return fmt.Sprintf(
+		"install the rclone Docker volume plugin on the host: docker plugin install rclone/docker-volume-rclone:%s --alias rclone --grant-all-permissions; on Linux also install fuse3 and ensure /dev/fuse is available, or run 'qall dataloader setup' to automate this",
+		normalisePluginArch(arch),
 	)
 }
 
@@ -675,20 +737,43 @@ func classifyDataloaderErr(err error) error {
 		return errors.Join(object.ErrDataloaderTimeout, err)
 	}
 
-	msg := strings.ToLower(err.Error())
-
-	for _, needle := range []string{"no such plugin", "plugin not found", `plugin "rclone" not found`, "looking up volume plugin", "is disabled", "fuse"} {
-		if strings.Contains(msg, needle) {
-			return errors.Join(object.ErrDataloaderDependencyMissing, err)
-		}
+	if isDataloaderDependencyError(err) {
+		return errors.Join(object.ErrDataloaderDependencyMissing, err)
 	}
 
 	return errors.Join(object.ErrDataloaderMountFailed, err)
 }
 
+func isDataloaderDependencyError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	if errors.Is(err, object.ErrDataloaderDependencyMissing) {
+		return true
+	}
+
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"no such plugin",
+		"plugin not found",
+		`plugin "rclone" not found`,
+		"plugin rclone not found",
+		"looking up volume plugin",
+		"legacy plugin",
+		"is disabled",
+		"fuse",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+
+	return false
+}
+
 func volumeMountSources(mounts []mount.Mount) []string {
 	var out []string
-
 	for _, m := range mounts {
 		if m.Type == mount.TypeVolume && m.Source != "" {
 			out = append(out, m.Source)
