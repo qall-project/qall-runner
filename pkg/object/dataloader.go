@@ -19,6 +19,7 @@ var (
 	ErrDataloaderDependencyMissing = errors.New("dataloader host dependency missing")
 	ErrDataloaderMountFailed       = errors.New("dataloader volume mount failed")
 	ErrDataloaderTimeout           = errors.New("dataloader volume operation timed out")
+	ErrIntegrityViolation          = errors.New("cryptographic integrity violation")
 )
 
 type DataloaderSpec struct {

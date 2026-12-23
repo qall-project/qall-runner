@@ -9,6 +9,7 @@ import (
 
 	"golang.org/x/sync/errgroup"
 
+	dataobj "github.com/qall-project/qall-data/go/pkg/object"
 	"github.com/qall-project/qall-runner/pkg/backend"
 	"github.com/qall-project/qall-runner/pkg/blockstore"
 	"github.com/qall-project/qall-runner/pkg/object"
@@ -23,7 +24,7 @@ type Config struct {
 
 type Core struct {
 	backend   backend.ContainerBackend
-	workspace blockstore.BlockWorkspace // Optional when callers always supply HostBlockRegistryDir
+	workspace blockstore.BlockWorkspace // Optional when callers manage HostBlockRegistryDir externally
 	cfg       Config
 	logger    *slog.Logger
 }
@@ -35,7 +36,7 @@ func NewCore(
 	logger *slog.Logger,
 ) (*Core, error) {
 	if backend == nil {
-		return nil, fmt.Errorf("Core: container backend is required")
+		return nil, fmt.Errorf("runner: container backend is required")
 	}
 
 	if cfg.DefaultPullPolicy == "" {
@@ -54,66 +55,93 @@ func NewCore(
 	}, nil
 }
 
-// PrepareTask pulls the task image and downloads its block tree (task + optional input artifact)
-// into the local cache without starting any container.
+// FetchTask ensures the full task DAG (and artifact when a remote registry is configured) exists locally.
+func (r *Core) FetchTask(ctx context.Context, taskHash, artifactHash string) error {
+	if r.workspace == nil {
+		return nil
+	}
+
+	roots := []string{taskHash}
+	if strings.TrimSpace(artifactHash) != "" && r.workspace.HasRemote() {
+		roots = append(roots, artifactHash)
+	}
+
+	_, err := r.workspace.Fetch(ctx, roots, func(rootHash string) {
+		if r.cfg.OnPullingBlocks != nil {
+			r.cfg.OnPullingBlocks(ctx, rootHash)
+		}
+	})
+	return err
+}
+
+// FetchWorker ensures the worker node and its payload exist locally.
+func (r *Core) FetchWorker(ctx context.Context, workerHash string) error {
+	if r.workspace == nil {
+		return nil
+	}
+
+	_, err := r.workspace.Fetch(ctx, []string{workerHash}, func(rootHash string) {
+		if r.cfg.OnPullingBlocks != nil {
+			r.cfg.OnPullingBlocks(ctx, rootHash)
+		}
+	})
+	return err
+}
+
+func (r *Core) GetTaskPayload(ctx context.Context, taskHash string) (dataobj.TaskPayload, error) {
+	if r.workspace == nil {
+		return dataobj.TaskPayload{}, fmt.Errorf("runner: no block workspace configured")
+	}
+	return r.workspace.GetTaskPayload(ctx, taskHash)
+}
+
+func (r *Core) GetWorkerPayload(ctx context.Context, workerHash string) (dataobj.WorkerPayload, error) {
+	if r.workspace == nil {
+		return dataobj.WorkerPayload{}, fmt.Errorf("runner: no block workspace configured")
+	}
+	return r.workspace.GetWorkerPayload(ctx, workerHash)
+}
+
+func (r *Core) GetPayload(ctx context.Context, hash string) (dataobj.Payload, error) {
+	if r.workspace == nil {
+		return dataobj.Payload{}, fmt.Errorf("runner: no block workspace configured")
+	}
+	return r.workspace.GetPayload(ctx, hash)
+}
+
+// PrepareTask pulls the task image and fetches its block tree locally without starting a container.
 func (r *Core) PrepareTask(ctx context.Context, req object.PrepareTaskRequest) error {
-	if strings.TrimSpace(req.Image) == "" {
-		return fmt.Errorf("prepare task: image is required")
-	}
-
-	if strings.TrimSpace(req.TaskHash) == "" {
-		return fmt.Errorf("prepare task: task_hash is required")
+	if strings.TrimSpace(req.Image) == "" || strings.TrimSpace(req.TaskHash) == "" {
+		return fmt.Errorf("prepare task: image and task_hash are required")
 	}
 
 	g, gCtx := errgroup.WithContext(ctx)
-
 	g.Go(func() error {
 		return r.ensureImage(gCtx, req.Image, req.PullPolicy, req.RegistryAuth)
 	})
-
-	if r.workspace != nil {
-		g.Go(func() error {
-			return r.workspace.Stage(gCtx, []string{req.TaskHash, req.ArtifactHash}, func(rootHash string) {
-				if r.cfg.OnPullingBlocks != nil {
-					r.cfg.OnPullingBlocks(gCtx, rootHash)
-				}
-			})
-		})
-	}
-
+	g.Go(func() error {
+		return r.FetchTask(gCtx, req.TaskHash, req.ArtifactHash)
+	})
 	return g.Wait()
 }
 
-// PrepareWorker pulls the worker image and downloads its block tree without starting any container.
+// PrepareWorker pulls the worker image and fetches its block tree locally without starting a container.
 func (r *Core) PrepareWorker(ctx context.Context, req object.PrepareWorkerRequest) error {
-	if strings.TrimSpace(req.Image) == "" {
-		return fmt.Errorf("prepare worker: image is required")
-	}
-
-	if strings.TrimSpace(req.WorkerHash) == "" {
-		return fmt.Errorf("prepare worker: worker_hash is required")
+	if strings.TrimSpace(req.Image) == "" || strings.TrimSpace(req.WorkerHash) == "" {
+		return fmt.Errorf("prepare worker: image and worker_hash are required")
 	}
 
 	g, gCtx := errgroup.WithContext(ctx)
-
 	g.Go(func() error {
 		return r.ensureImage(gCtx, req.Image, req.PullPolicy, req.RegistryAuth)
 	})
-
-	if r.workspace != nil {
-		g.Go(func() error {
-			return r.workspace.Stage(gCtx, []string{req.WorkerHash}, func(rootHash string) {
-				if r.cfg.OnPullingBlocks != nil {
-					r.cfg.OnPullingBlocks(gCtx, rootHash)
-				}
-			})
-		})
-	}
-
+	g.Go(func() error {
+		return r.FetchWorker(gCtx, req.WorkerHash)
+	})
 	return g.Wait()
 }
 
-// StartTask ensures all required artifacts (image + blocks) are ready locally, then starts the task container.
+// StartTask ensures the image and block tree are present locally, then starts the task container.
 func (r *Core) StartTask(ctx context.Context, req object.StartTaskRequest) (object.ContainerHandle, error) {
 	if req.TaskRunID == "" || req.WorkflowRunID == "" || req.TaskHash == "" || req.Image == "" {
 		return object.ContainerHandle{}, fmt.Errorf("start task: workflow_run_id, task_run_id, task_hash, and image are required")
@@ -123,26 +151,19 @@ func (r *Core) StartTask(ctx context.Context, req object.StartTaskRequest) (obje
 		return object.ContainerHandle{}, err
 	}
 
-	hostRegistryDir, leased, err := r.resolveRegistryDir(ctx, req.TaskRunID, req.HostBlockRegistryDir, req.TaskHash, req.ArtifactHash)
+	if err := r.FetchTask(ctx, req.TaskHash, req.ArtifactHash); err != nil {
+		return object.ContainerHandle{}, err
+	}
 
+	hostRegistryDir, err := r.resolveRegistryDir(req.HostBlockRegistryDir)
 	if err != nil {
 		return object.ContainerHandle{}, err
 	}
 
-	handle, err := r.backend.StartTaskContainer(ctx, req, hostRegistryDir)
-
-	if err != nil {
-		if leased {
-			_ = r.workspace.ReleaseRun(req.TaskRunID)
-		}
-
-		return object.ContainerHandle{}, err
-	}
-
-	return handle, nil
+	return r.backend.StartTaskContainer(ctx, req, hostRegistryDir)
 }
 
-// StartWorker ensures the worker image and blocks are ready locally, then starts the worker container.
+// StartWorker ensures the image and worker blocks are present locally, then starts the worker container.
 func (r *Core) StartWorker(ctx context.Context, req object.StartWorkerRequest) (object.ContainerHandle, error) {
 	if req.WorkerRunID == "" || req.WorkerHash == "" || req.Image == "" {
 		return object.ContainerHandle{}, fmt.Errorf("start worker: worker_run_id, worker_hash, and image are required")
@@ -152,23 +173,16 @@ func (r *Core) StartWorker(ctx context.Context, req object.StartWorkerRequest) (
 		return object.ContainerHandle{}, err
 	}
 
-	hostRegistryDir, leased, err := r.resolveRegistryDir(ctx, req.WorkerRunID, req.HostBlockRegistryDir, req.WorkerHash)
+	if err := r.FetchWorker(ctx, req.WorkerHash); err != nil {
+		return object.ContainerHandle{}, err
+	}
 
+	hostRegistryDir, err := r.resolveRegistryDir(req.HostBlockRegistryDir)
 	if err != nil {
 		return object.ContainerHandle{}, err
 	}
 
-	handle, err := r.backend.StartWorkerContainer(ctx, req, hostRegistryDir)
-
-	if err != nil {
-		if leased {
-			_ = r.workspace.ReleaseRun(req.WorkerRunID)
-		}
-
-		return object.ContainerHandle{}, err
-	}
-
-	return handle, nil
+	return r.backend.StartWorkerContainer(ctx, req, hostRegistryDir)
 }
 
 func (r *Core) GetState(ctx context.Context, containerID string) (object.ContainerState, error) {
@@ -191,33 +205,17 @@ func (r *Core) StopAll(ctx context.Context) error {
 	return r.backend.StopAllManaged(ctx)
 }
 
-// ClearTask removes the task container, secret token, dataloader volumes, per-task /registry mount,
-// and (when EvictBlocks is set) any unleased cached blocks for TaskHash and ArtifactHash.
 func (r *Core) ClearTask(ctx context.Context, req object.ClearTaskRequest) error {
 	var errs []error
 
 	if err := r.backend.RemoveContainer(ctx, req.ContainerID, req.TaskRunID); err != nil {
 		errs = append(errs, err)
 	}
-
 	if req.TaskRunID != "" {
 		if err := r.backend.ReapTaskVolumes(ctx, req.TaskRunID); err != nil {
 			errs = append(errs, err)
 		}
-
-		if r.workspace != nil {
-			if err := r.workspace.ReleaseRun(req.TaskRunID); err != nil {
-				errs = append(errs, err)
-			}
-		}
 	}
-
-	if req.EvictBlocks && r.workspace != nil {
-		if err := r.workspace.EvictRoots([]string{req.TaskHash, req.ArtifactHash}); err != nil {
-			errs = append(errs, err)
-		}
-	}
-
 	if req.RemoveImage != "" {
 		if err := r.backend.RemoveImage(ctx, req.RemoveImage); err != nil {
 			errs = append(errs, err)
@@ -227,26 +225,12 @@ func (r *Core) ClearTask(ctx context.Context, req object.ClearTaskRequest) error
 	return errors.Join(errs...)
 }
 
-// ClearWorker removes the worker container, secret token, per-worker /registry mount, and unleased cached blocks.
 func (r *Core) ClearWorker(ctx context.Context, req object.ClearWorkerRequest) error {
 	var errs []error
 
 	if err := r.backend.RemoveContainer(ctx, req.ContainerID, req.WorkerRunID); err != nil {
 		errs = append(errs, err)
 	}
-
-	if req.WorkerRunID != "" && r.workspace != nil {
-		if err := r.workspace.ReleaseRun(req.WorkerRunID); err != nil {
-			errs = append(errs, err)
-		}
-	}
-
-	if req.EvictBlocks && r.workspace != nil {
-		if err := r.workspace.EvictRoots([]string{req.WorkerHash}); err != nil {
-			errs = append(errs, err)
-		}
-	}
-
 	if req.RemoveImage != "" {
 		if err := r.backend.RemoveImage(ctx, req.RemoveImage); err != nil {
 			errs = append(errs, err)
@@ -256,19 +240,29 @@ func (r *Core) ClearWorker(ctx context.Context, req object.ClearWorkerRequest) e
 	return errors.Join(errs...)
 }
 
-// ClearWorkflowRun reaps any run-scoped dataloader volumes and deletes the shared /workdir sandbox directory.
 func (r *Core) ClearWorkflowRun(ctx context.Context, workflowRunID string) error {
 	var errs []error
 
 	if err := r.backend.ReapWorkflowRunVolumes(ctx, workflowRunID); err != nil {
 		errs = append(errs, err)
 	}
-
 	if err := r.backend.RemoveWorkflowSandbox(workflowRunID); err != nil {
 		errs = append(errs, err)
 	}
 
 	return errors.Join(errs...)
+}
+
+func (r *Core) ReapTaskVolumes(ctx context.Context, taskRunID string) error {
+	return r.backend.ReapTaskVolumes(ctx, taskRunID)
+}
+
+func (r *Core) ReapWorkflowRunVolumes(ctx context.Context, workflowRunID string) error {
+	return r.backend.ReapWorkflowRunVolumes(ctx, workflowRunID)
+}
+
+func (r *Core) RemoveWorkflowRunVolumes(ctx context.Context, workflowRunID string, names []string) error {
+	return r.backend.RemoveWorkflowRunVolumes(ctx, workflowRunID, names)
 }
 
 func (r *Core) Close() error {
@@ -279,7 +273,6 @@ func (r *Core) ensureImage(ctx context.Context, image string, policy object.Imag
 	if policy == "" {
 		policy = r.cfg.DefaultPullPolicy
 	}
-
 	if auth == nil {
 		auth = r.cfg.DefaultRegistryAuth
 	}
@@ -291,28 +284,12 @@ func (r *Core) ensureImage(ctx context.Context, image string, policy object.Imag
 	})
 }
 
-func (r *Core) resolveRegistryDir(
-	ctx context.Context,
-	runID, explicitHostDir string,
-	rootHashes ...string,
-) (string, bool, error) {
+func (r *Core) resolveRegistryDir(explicitHostDir string) (string, error) {
 	if trimmed := strings.TrimSpace(explicitHostDir); trimmed != "" {
-		return trimmed, false, nil
+		return trimmed, nil
 	}
-
 	if r.workspace == nil {
-		return "", false, fmt.Errorf("no block workspace configured and HostBlockRegistryDir is empty")
+		return "", fmt.Errorf("no block workspace configured and HostBlockRegistryDir is empty")
 	}
-
-	dir, err := r.workspace.Materialize(ctx, runID, rootHashes, func(rootHash string) {
-		if r.cfg.OnPullingBlocks != nil {
-			r.cfg.OnPullingBlocks(ctx, rootHash)
-		}
-	})
-
-	if err != nil {
-		return "", false, err
-	}
-
-	return dir, true, nil
+	return r.workspace.LocalDir(), nil
 }

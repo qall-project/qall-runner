@@ -4,8 +4,10 @@ go 1.27.4
 
 require (
 	github.com/containerd/errdefs v1.0.0
+	github.com/ipfs/go-cid v0.6.2
 	github.com/moby/moby/api v1.57.1
 	github.com/moby/moby/client v0.6.4
+	github.com/multiformats/go-multihash v0.2.3
 	github.com/qall-project/qall-data/go v0.1.1
 	golang.org/x/sync v0.25.0
 )
@@ -19,7 +21,6 @@ require (
 	github.com/felixge/httpsnoop v1.0.4 // indirect
 	github.com/go-logr/logr v1.4.2 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect
-	github.com/ipfs/go-cid v0.6.2 // indirect
 	github.com/ipld/go-ipld-prime v0.24.0 // indirect
 	github.com/klauspost/cpuid/v2 v2.0.9 // indirect
 	github.com/minio/sha256-simd v1.0.0 // indirect
@@ -28,7 +29,6 @@ require (
 	github.com/multiformats/go-base32 v0.1.0 // indirect
 	github.com/multiformats/go-base36 v0.2.0 // indirect
 	github.com/multiformats/go-multibase v0.3.0 // indirect
-	github.com/multiformats/go-multihash v0.2.3 // indirect
 	github.com/multiformats/go-varint v0.1.0 // indirect
 	github.com/opencontainers/go-digest v1.0.0 // indirect
 	github.com/opencontainers/image-spec v1.1.1 // indirect

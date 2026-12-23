@@ -4,10 +4,11 @@ import (
 	"context"
 	"errors"
 	"os"
-	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
+	dataobj "github.com/qall-project/qall-data/go/pkg/object"
 	"github.com/qall-project/qall-runner/pkg/backend"
 	"github.com/qall-project/qall-runner/pkg/blockstore"
 	"github.com/qall-project/qall-runner/pkg/core"
@@ -165,40 +166,56 @@ func TestCore_ValidationErrors(t *testing.T) {
 		t.Fatal("expected error when backend is nil")
 	}
 
-	c, err := core.NewCore(&stubContainerBackend{}, nil, core.Config{}, nil)
+	r, err := core.NewCore(&stubContainerBackend{}, nil, core.Config{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	if err := c.PrepareTask(context.Background(), object.PrepareTaskRequest{TaskHash: "h1"}); err == nil {
+	if err := r.PrepareTask(context.Background(), object.PrepareTaskRequest{TaskHash: "h1"}); err == nil {
 		t.Fatal("expected error when PrepareTask image is empty")
 	}
 
-	if err := c.PrepareTask(context.Background(), object.PrepareTaskRequest{Image: "img:1"}); err == nil {
+	if err := r.PrepareTask(context.Background(), object.PrepareTaskRequest{Image: "img:1"}); err == nil {
 		t.Fatal("expected error when PrepareTask task_hash is empty")
 	}
 
-	if err := c.PrepareWorker(context.Background(), object.PrepareWorkerRequest{WorkerHash: "w1"}); err == nil {
+	if err := r.PrepareWorker(context.Background(), object.PrepareWorkerRequest{WorkerHash: "w1"}); err == nil {
 		t.Fatal("expected error when PrepareWorker image is empty")
 	}
 
-	if _, err := c.StartTask(context.Background(), object.StartTaskRequest{TaskRunID: "tr-1"}); err == nil {
+	if err := r.PrepareWorker(context.Background(), object.PrepareWorkerRequest{Image: "img:1"}); err == nil {
+		t.Fatal("expected error when PrepareWorker worker_hash is empty")
+	}
+
+	if _, err := r.StartTask(context.Background(), object.StartTaskRequest{TaskRunID: "tr-1"}); err == nil {
 		t.Fatal("expected error when StartTask required fields are missing")
 	}
 
-	if _, err := c.StartWorker(context.Background(), object.StartWorkerRequest{WorkerRunID: "wr-1"}); err == nil {
+	if _, err := r.StartWorker(context.Background(), object.StartWorkerRequest{WorkerRunID: "wr-1"}); err == nil {
 		t.Fatal("expected error when StartWorker required fields are missing")
 	}
 }
 
 func TestCore_PrepareAndHooks(t *testing.T) {
+	localDir := t.TempDir()
+	taskPayload := mustTaskPayloadBlock(t, "run()")
+	taskNode := mustTaskNodeBlock(t, taskPayload.Hash, nil)
+	artifact := mustRawBlock(t, []byte(`{"x":1}`))
+	workerPayload := mustWorkerPayloadBlock(t, "serve()")
+	workerNode := mustWorkerNodeBlock(t, workerPayload.Hash)
+
 	reg := newStubBlockRegistry(map[string][]byte{
-		"task_hash":   []byte(`{"type":"task"}`),
-		"art_hash":    []byte(`{"x":1}`),
-		"worker_hash": []byte(`{"type":"worker"}`),
+		taskNode.Hash:      taskNode.Data,
+		taskPayload.Hash:   taskPayload.Data,
+		artifact.Hash:      artifact.Data,
+		workerNode.Hash:    workerNode.Data,
+		workerPayload.Hash: workerPayload.Data,
 	})
 
-	ws, err := blockstore.NewWorkspace(reg, blockstore.Config{StateDir: t.TempDir()})
+	ws, err := blockstore.NewWorkspace(blockstore.Config{
+		LocalDir: localDir,
+		Remote:   reg,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +226,7 @@ func TestCore_PrepareAndHooks(t *testing.T) {
 	var mu sync.Mutex
 	var pulledImages, pulledBlocks []string
 
-	c, err := core.NewCore(be, ws, core.Config{
+	r, err := core.NewCore(be, ws, core.Config{
 		DefaultRegistryAuth: defaultAuth,
 		DefaultPullPolicy:   object.PullAlways,
 		OnPullingImage: func(_ context.Context, image string) {
@@ -223,17 +240,15 @@ func TestCore_PrepareAndHooks(t *testing.T) {
 			mu.Unlock()
 		},
 	}, nil)
-
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	err = c.PrepareTask(context.Background(), object.PrepareTaskRequest{
+	err = r.PrepareTask(context.Background(), object.PrepareTaskRequest{
 		Image:        "rg.local/task:v1",
-		TaskHash:     "task_hash",
-		ArtifactHash: "art_hash",
+		TaskHash:     taskNode.Hash,
+		ArtifactHash: artifact.Hash,
 	})
-
 	if err != nil {
 		t.Fatalf("PrepareTask failed: %v", err)
 	}
@@ -242,20 +257,23 @@ func TestCore_PrepareAndHooks(t *testing.T) {
 		t.Fatalf("expected default policy/auth applied, got %+v", be.pullCalls)
 	}
 
-	if len(pulledImages) != 1 || pulledImages[0] != "rg.local/task:v1" {
+	if !slices.Equal(pulledImages, []string{"rg.local/task:v1"}) {
 		t.Fatalf("unexpected OnPullingImage hook calls: %v", pulledImages)
 	}
 
-	if len(pulledBlocks) != 2 {
-		t.Fatalf("expected 2 OnPullingBlocks calls (task + artifact), got %v", pulledBlocks)
+	if !slices.Equal(pulledBlocks, []string{taskNode.Hash, artifact.Hash}) {
+		t.Fatalf("expected OnPullingBlocks for task and artifact, got %v", pulledBlocks)
 	}
 
-	err = c.PrepareWorker(context.Background(), object.PrepareWorkerRequest{
+	if _, err := os.Stat(localBlockPath(localDir, taskPayload.Hash)); err != nil {
+		t.Fatalf("expected task payload fetched recursively into %s: %v", localDir, err)
+	}
+
+	err = r.PrepareWorker(context.Background(), object.PrepareWorkerRequest{
 		Image:      "rg.local/worker:v1",
 		PullPolicy: object.PullNever,
-		WorkerHash: "worker_hash",
+		WorkerHash: workerNode.Hash,
 	})
-
 	if err != nil {
 		t.Fatalf("PrepareWorker failed: %v", err)
 	}
@@ -263,16 +281,100 @@ func TestCore_PrepareAndHooks(t *testing.T) {
 	if be.pullCalls[1].policy != object.PullNever {
 		t.Fatalf("expected request PullPolicy override, got %q", be.pullCalls[1].policy)
 	}
+
+	if _, err := os.Stat(localBlockPath(localDir, workerPayload.Hash)); err != nil {
+		t.Fatalf("expected worker payload fetched recursively into %s: %v", localDir, err)
+	}
+
+	if !slices.Equal(pulledBlocks, []string{taskNode.Hash, artifact.Hash, workerNode.Hash}) {
+		t.Fatalf("unexpected OnPullingBlocks sequence: %v", pulledBlocks)
+	}
+}
+
+func TestCore_LocalOnlySkipsArtifactFetchAndExposesPayloads(t *testing.T) {
+	localDir := t.TempDir()
+	tp := mustTaskPayloadBlock(t, "local_task()")
+	tn := mustTaskNodeBlock(t, tp.Hash, nil)
+	wp := mustWorkerPayloadBlock(t, "local_worker()")
+	wn := mustWorkerNodeBlock(t, wp.Hash)
+	separateArtifact := mustRawBlock(t, []byte("stored-in-artifact-dir"))
+
+	mustWriteLocalFile(t, localDir, tp.Hash, tp.Data)
+	mustWriteLocalFile(t, localDir, tn.Hash, tn.Data)
+	mustWriteLocalFile(t, localDir, wp.Hash, wp.Data)
+	mustWriteLocalFile(t, localDir, wn.Hash, wn.Data)
+
+	ws, err := blockstore.NewWorkspace(blockstore.Config{
+		LocalDir: localDir,
+		ReadOnly: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	r, err := core.NewCore(&stubContainerBackend{}, ws, core.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// In local-only mode (HasRemote == false), missing ArtifactHash must be skipped.
+	err = r.PrepareTask(context.Background(), object.PrepareTaskRequest{
+		Image:        "local/task:v1",
+		TaskHash:     tn.Hash,
+		ArtifactHash: separateArtifact.Hash,
+	})
+	if err != nil {
+		t.Fatalf("PrepareTask in local-only mode failed: %v", err)
+	}
+
+	gotTP, err := r.GetTaskPayload(context.Background(), tn.Hash)
+	if err != nil || gotTP.Code != "local_task()" {
+		t.Fatalf("unexpected GetTaskPayload result: %+v err=%v", gotTP, err)
+	}
+
+	gotWP, err := r.GetWorkerPayload(context.Background(), wn.Hash)
+	if err != nil || gotWP.Code != "local_worker()" {
+		t.Fatalf("unexpected GetWorkerPayload result: %+v err=%v", gotWP, err)
+	}
+
+	gotBP, err := r.GetPayload(context.Background(), tn.Hash)
+	if err != nil || gotBP.Type != dataobj.TypeTaskPayload {
+		t.Fatalf("unexpected GetPayload result: %+v err=%v", gotBP, err)
+	}
+
+	// Without a workspace, payload helpers fail cleanly.
+	rNoWS, err := core.NewCore(&stubContainerBackend{}, nil, core.Config{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := rNoWS.GetTaskPayload(context.Background(), tn.Hash); err == nil {
+		t.Fatal("expected GetTaskPayload to fail without workspace")
+	}
+	if _, err := rNoWS.GetWorkerPayload(context.Background(), wn.Hash); err == nil {
+		t.Fatal("expected GetWorkerPayload to fail without workspace")
+	}
+	if _, err := rNoWS.GetPayload(context.Background(), tn.Hash); err == nil {
+		t.Fatal("expected GetPayload to fail without workspace")
+	}
 }
 
 func TestCore_StartTaskAndClearLifecycle(t *testing.T) {
-	stateDir := t.TempDir()
+	localDir := t.TempDir()
+	tp := mustTaskPayloadBlock(t, "return 1")
+	tn := mustTaskNodeBlock(t, tp.Hash, nil)
+	artifact := mustRawBlock(t, []byte(`{"input":42}`))
+
 	reg := newStubBlockRegistry(map[string][]byte{
-		"task_h": []byte(`{"type":"task"}`),
-		"art_h":  []byte(`{"input":42}`),
+		tn.Hash:       tn.Data,
+		tp.Hash:       tp.Data,
+		artifact.Hash: artifact.Data,
 	})
 
-	ws, err := blockstore.NewWorkspace(reg, blockstore.Config{StateDir: stateDir})
+	ws, err := blockstore.NewWorkspace(blockstore.Config{
+		LocalDir: localDir,
+		Remote:   reg,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -282,19 +384,18 @@ func TestCore_StartTaskAndClearLifecycle(t *testing.T) {
 		logsToReturn:  "task completed\n",
 	}
 
-	c, err := core.NewCore(be, ws, core.Config{}, nil)
+	r, err := core.NewCore(be, ws, core.Config{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	handle, err := c.StartTask(context.Background(), object.StartTaskRequest{
+	handle, err := r.StartTask(context.Background(), object.StartTaskRequest{
 		Image:         "rg.local/task:v1",
 		WorkflowRunID: "wf-1",
 		TaskRunID:     "tr-1",
-		TaskHash:      "task_h",
-		ArtifactHash:  "art_h",
+		TaskHash:      tn.Hash,
+		ArtifactHash:  artifact.Hash,
 	})
-
 	if err != nil {
 		t.Fatalf("StartTask failed: %v", err)
 	}
@@ -303,93 +404,130 @@ func TestCore_StartTaskAndClearLifecycle(t *testing.T) {
 		t.Fatalf("unexpected container handle: %+v", handle)
 	}
 
-	// Verify materialized /registry directory was passed to the backend.
-	if _, err := os.Stat(filepath.Join(be.lastRegistryDir, blockstore.DefaultBlockRelPath("task_h"))); err != nil {
-		t.Fatalf("expected task block materialized in %s: %v", be.lastRegistryDir, err)
+	// Backend receives the shared LocalDir directly, with all blocks already fetched.
+	if be.lastRegistryDir != localDir {
+		t.Fatalf("expected backend registry dir %q, got %q", localDir, be.lastRegistryDir)
 	}
 
-	st, err := c.Wait(context.Background(), handle.ContainerID)
+	for _, h := range []string{tn.Hash, tp.Hash, artifact.Hash} {
+		if _, err := os.Stat(localBlockPath(localDir, h)); err != nil {
+			t.Fatalf("expected block %s cached in %s: %v", h, localDir, err)
+		}
+	}
+
+	st, err := r.Wait(context.Background(), handle.ContainerID)
 	if err != nil || st.Status != object.StatusDone {
 		t.Fatalf("unexpected wait result: state=%+v err=%v", st, err)
 	}
 
-	logs, err := c.TailLogs(context.Background(), handle.ContainerID, 50)
+	logs, err := r.TailLogs(context.Background(), handle.ContainerID, 50)
 	if err != nil || logs != "task completed\n" {
 		t.Fatalf("unexpected logs: %q err=%v", logs, err)
 	}
 
-	// ClearTask removes container, volumes, run workspace, cached blocks and image.
-	err = c.ClearTask(context.Background(), object.ClearTaskRequest{
-		ContainerID:  handle.ContainerID,
-		TaskRunID:    "tr-1",
-		TaskHash:     "task_h",
-		ArtifactHash: "art_h",
-		EvictBlocks:  true,
-		RemoveImage:  "rg.local/task:v1",
+	// ClearTask removes container, volumes and image, while leaving the stateless block cache intact.
+	err = r.ClearTask(context.Background(), object.ClearTaskRequest{
+		ContainerID: handle.ContainerID,
+		TaskRunID:   "tr-1",
+		RemoveImage: "rg.local/task:v1",
 	})
-
 	if err != nil {
 		t.Fatalf("ClearTask failed: %v", err)
 	}
 
-	if _, err := os.Stat(be.lastRegistryDir); !os.IsNotExist(err) {
-		t.Fatalf("expected run registry dir to be removed after ClearTask")
+	if _, err := os.Stat(localBlockPath(localDir, tn.Hash)); err != nil {
+		t.Fatalf("expected cached block to remain in stateless LocalDir after ClearTask: %v", err)
 	}
 
 	if len(be.removedConts) != 1 || len(be.reapedTasks) != 1 || len(be.removedImages) != 1 {
 		t.Fatalf("expected container, task volumes and image to be cleaned up")
 	}
 
-	if err := c.ClearWorkflowRun(context.Background(), "wf-1"); err != nil {
+	if err := r.ClearWorkflowRun(context.Background(), "wf-1"); err != nil {
 		t.Fatalf("ClearWorkflowRun failed: %v", err)
 	}
 
 	if len(be.reapedWorkflows) != 1 || len(be.removedSandbox) != 1 {
 		t.Fatalf("expected workflow volumes and sandbox to be cleaned up")
 	}
+
+	err = r.ClearWorker(context.Background(), object.ClearWorkerRequest{
+		ContainerID: "cid-worker-wr-1",
+		WorkerRunID: "wr-1",
+		RemoveImage: "rg.local/worker:v1",
+	})
+	if err != nil {
+		t.Fatalf("ClearWorker failed: %v", err)
+	}
+
+	if len(be.removedConts) != 2 || len(be.removedImages) != 2 {
+		t.Fatalf("expected worker container and image to be cleaned up")
+	}
 }
 
-func TestCore_StartTaskRollbackOnBackendFailure(t *testing.T) {
-	stateDir := t.TempDir()
-	reg := newStubBlockRegistry(map[string][]byte{"task_h": []byte("code")})
+func TestCore_StartTaskBackendAndFetchErrors(t *testing.T) {
+	localDir := t.TempDir()
+	tp := mustTaskPayloadBlock(t, "return 1")
+	tn := mustTaskNodeBlock(t, tp.Hash, nil)
+	missingNode := mustTaskNodeBlock(t, mustTaskPayloadBlock(t, "missing").Hash, nil)
 
-	ws, err := blockstore.NewWorkspace(reg, blockstore.Config{StateDir: stateDir})
+	reg := newStubBlockRegistry(map[string][]byte{
+		tn.Hash: tn.Data,
+		tp.Hash: tp.Data,
+	})
+
+	ws, err := blockstore.NewWorkspace(blockstore.Config{
+		LocalDir: localDir,
+		Remote:   reg,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	be := &stubContainerBackend{startTaskErr: errors.New("docker start failed")}
-	c, err := core.NewCore(be, ws, core.Config{}, nil)
+	r, err := core.NewCore(be, ws, core.Config{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	_, err = c.StartTask(context.Background(), object.StartTaskRequest{
+	// Missing block fails before StartTaskContainer is invoked.
+	_, err = r.StartTask(context.Background(), object.StartTaskRequest{
 		Image:         "rg.local/task:v1",
 		WorkflowRunID: "wf-1",
-		TaskRunID:     "tr-rollback",
-		TaskHash:      "task_h",
+		TaskRunID:     "tr-missing",
+		TaskHash:      missingNode.Hash,
 	})
-
 	if err == nil {
-		t.Fatal("expected StartTask to fail")
+		t.Fatal("expected StartTask to fail when block is missing")
+	}
+	if be.lastRegistryDir != "" {
+		t.Fatalf("expected backend not to be called when fetch fails, got dir %q", be.lastRegistryDir)
 	}
 
-	// Materialized run dir must have been rolled back via ReleaseRun.
-	if _, statErr := os.Stat(be.lastRegistryDir); !os.IsNotExist(statErr) {
-		t.Fatalf("expected run registry dir %s to be rolled back on start failure", be.lastRegistryDir)
+	// Backend failure surfaces cleanly while fetched blocks remain cached in LocalDir.
+	_, err = r.StartTask(context.Background(), object.StartTaskRequest{
+		Image:         "rg.local/task:v1",
+		WorkflowRunID: "wf-1",
+		TaskRunID:     "tr-fail",
+		TaskHash:      tn.Hash,
+	})
+	if err == nil {
+		t.Fatal("expected StartTask to fail on backend error")
+	}
+	if _, statErr := os.Stat(localBlockPath(localDir, tn.Hash)); statErr != nil {
+		t.Fatalf("expected fetched block to remain cached in stateless LocalDir: %v", statErr)
 	}
 }
 
 func TestCore_ExplicitHostRegistryDirWithoutWorkspace(t *testing.T) {
 	be := &stubContainerBackend{}
-	c, err := core.NewCore(be, nil, core.Config{}, nil)
+	r, err := core.NewCore(be, nil, core.Config{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
 	// Without workspace and without HostBlockRegistryDir -> error.
-	_, err = c.StartWorker(context.Background(), object.StartWorkerRequest{
+	_, err = r.StartWorker(context.Background(), object.StartWorkerRequest{
 		Image:       "local-worker:v1",
 		WorkerRunID: "wr-1",
 		WorkerHash:  "wh-1",
@@ -399,13 +537,12 @@ func TestCore_ExplicitHostRegistryDirWithoutWorkspace(t *testing.T) {
 	}
 
 	// Explicit HostBlockRegistryDir works without a workspace (qall-daemon mode).
-	handle, err := c.StartWorker(context.Background(), object.StartWorkerRequest{
+	handle, err := r.StartWorker(context.Background(), object.StartWorkerRequest{
 		Image:                "local-worker:v1",
 		WorkerRunID:          "wr-1",
 		WorkerHash:           "wh-1",
 		HostBlockRegistryDir: "/host/qall/registry",
 	})
-
 	if err != nil {
 		t.Fatalf("StartWorker failed: %v", err)
 	}
@@ -426,12 +563,12 @@ func TestCore_ClearTaskAggregatesAllErrors(t *testing.T) {
 		removeImageErr:     errImg,
 	}
 
-	c, err := core.NewCore(be, nil, core.Config{}, nil)
+	r, err := core.NewCore(be, nil, core.Config{}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	err = c.ClearTask(context.Background(), object.ClearTaskRequest{
+	err = r.ClearTask(context.Background(), object.ClearTaskRequest{
 		ContainerID: "cid-1",
 		TaskRunID:   "tr-1",
 		RemoveImage: "img:1",

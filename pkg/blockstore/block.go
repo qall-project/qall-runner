@@ -2,19 +2,24 @@ package blockstore
 
 import (
 	"context"
+
+	dataobj "github.com/qall-project/qall-data/go/pkg/object"
 )
 
-// BlockRegistry fetches raw content-addressed blocks from the remote block-registry-service.
-// Matches build-worker's BlockRegistry contract so the same gRPC/HTTP client can be reused.
+// BlockRegistry fetches raw content-addressed blocks from a remote block-registry-service.
+// Satisfied directly by github.com/qall-project/qall-registry/client/go/pkg/client.GrpcRegistryClient.
 type BlockRegistry interface {
 	GetBlock(ctx context.Context, hash string) ([]byte, error)
 }
 
-// BlockWorkspace stages remote block trees into a local cache and materializes isolated
-// read-only /registry directories for individual task or worker runs.
+// BlockWorkspace provides stateless, local-first access to IPLD blocks with optional remote
+// fallback, CID integrity checks, and recursive DAG fetching for tasks and workers.
 type BlockWorkspace interface {
-	Stage(ctx context.Context, rootHashes []string, onFetch func(rootHash string)) error
-	Materialize(ctx context.Context, runID string, rootHashes []string, onFetch func(rootHash string)) (string, error)
-	ReleaseRun(runID string) error
-	EvictRoots(rootHashes []string) error
+	LocalDir() string
+	HasRemote() bool
+	GetBlock(ctx context.Context, hash string) ([]byte, error)
+	Fetch(ctx context.Context, rootHashes []string, onFetch func(rootHash string)) ([]string, error)
+	GetTaskPayload(ctx context.Context, taskHash string) (dataobj.TaskPayload, error)
+	GetWorkerPayload(ctx context.Context, workerHash string) (dataobj.WorkerPayload, error)
+	GetPayload(ctx context.Context, hash string) (dataobj.Payload, error)
 }
